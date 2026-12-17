@@ -1,0 +1,796 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ブリキ人形のさんぽ</title>
+<meta name="claude:search" content="小さなブリキの人形を操作して平原と洞窟を歩く3Dの三人称視点ブラウザゲーム。画面に指を置くとスティックが現れる。縦画面と横画面に対応。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@700&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#9fd4ee;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+canvas{display:block}
+#base,#knob{position:fixed;border-radius:50%;pointer-events:none;display:none;transform:translate(-50%,-50%)}
+#base{width:120px;height:120px;border:3px solid #fffc;background:#0002}
+#knob{width:54px;height:54px;background:#fffd;box-shadow:0 2px 8px #0005}
+#hint{position:fixed;left:0;right:0;bottom:calc(32px + env(safe-area-inset-bottom,0px));text-align:center;font:700 16px 'Zen Maru Gothic',sans-serif;color:#fff;text-shadow:0 1px 4px #000a;pointer-events:none;transition:opacity .6s}
+</style>
+</head>
+<body>
+<div id="base"></div><div id="knob"></div>
+<div id="hint">左側で歩く、右側で手を伸ばして掴む</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const T=THREE, R=Math.random;
+const renderer=new T.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));
+document.body.appendChild(renderer.domElement);
+const scene=new T.Scene();
+scene.background=new T.Color(0x9fd4ee);
+scene.fog=new T.Fog(0x9fd4ee,55,105); // 遠くは霧に隠して描かない
+const cam=new T.PerspectiveCamera(60,1,.1,220);
+scene.add(new T.HemisphereLight(0xffffff,0x56703a,.75));
+const sun=new T.DirectionalLight(0xfff0d0,.65);sun.position.set(20,40,15);scene.add(sun);
+
+// 洞窟:Z0が入口、dは奥行き
+const Z0=-18, W=5.5, H=5.5, L=55, BURY=23;
+const floorY=d=>d<6?0:-(d-6)*.35;
+const shade=d=>d<=0?1:Math.max(.035,1-d/36);
+const holeW=d=>{const r=-floorY(d)/H;return d<=0||r>=1?0:W*Math.sqrt(1-r*r)};
+
+const lam=c=>new T.MeshLambertMaterial({color:c});
+function mesh(geo,mat,x=0,y=0,z=0,parent=scene){const m=new T.Mesh(geo,mat);m.position.set(x,y,z);parent.add(m);return m}
+
+// 面を格子状に作る
+function grid(nu,nv,point,color,mat){
+  const p=[],c=[],idx=[];
+  for(let i=0;i<=nu;i++)for(let j=0;j<=nv;j++){
+    p.push(...point(i,j));const k=color(i,j);c.push(k.r,k.g,k.b);
+    if(i<nu&&j<nv){const a=i*(nv+1)+j,b=a+nv+1;idx.push(a,b,a+1,b,b+1,a+1)}
+  }
+  const g=new T.BufferGeometry();
+  g.setAttribute('position',new T.Float32BufferAttribute(p,3));
+  g.setAttribute('color',new T.Float32BufferAttribute(c,3));
+  g.setIndex(idx);g.computeVertexNormals();
+  return mesh(g,mat);
+}
+
+// 平原(洞窟の口の部分は開けておく)
+const grass=new T.Color(0x7cb84a);
+const gm=new T.MeshLambertMaterial({vertexColors:true,side:T.DoubleSide,fog:false});
+const nearGround=[-1,1].map(s=>grid(202,1,(i,j)=>{
+  const z=i===0?400:i===202?-400:101-i, x=j?400:holeW(Z0-z);
+  return[x*s,0,z];
+},()=>grass,gm));
+const field=mesh(new T.PlaneGeometry(440,440),new T.MeshLambertMaterial({color:grass,fog:false}));
+field.rotation.x=-Math.PI/2;field.visible=false;
+// 小屋の当たり判定の箱 [x0,x1,z0,z1,下端,上端,傾き,傾きの中心x]
+const walls=[];
+// 半径padの球が箱に触れていれば、押し出す向きと深さを返す
+function boxHit(p,pad){
+  for(const[x0,x1,z0,z1,y0,y1,tilt=0,mid=0]of walls){
+    const c=[p.x,p.y+tilt*(p.x-mid),p.z], lo=[x0,y0,z0], hi=[x1,y1,z1];
+    const d=c.map((v,i)=>v-Math.max(lo[i],Math.min(hi[i],v))), l=Math.hypot(...d);
+    if(l>=pad)continue;
+    if(l>0)return{n:V(...d).divideScalar(l),depth:pad-l};
+    const face=c.flatMap((v,i)=>[v-lo[i],hi[i]-v]), k=face.indexOf(Math.min(...face)), n=V(0,0,0);
+    n.setComponent(k>>1,k%2?1:-1);return{n,depth:face[k]+pad};
+  }
+}
+
+// 遠くの山
+const rocks=[];
+// この高さより低い岩は登れる
+const CLIMB=.65;
+let lift=0;
+function height(x,z){
+  const g=inside?floorY(Math.max(0,Z0-z)):0;
+  let h=g;
+  for(const r of rocks){
+    if(r.y+r.r>=g+CLIMB)continue;
+    const d=(x-r.x)**2+(z-r.z)**2;
+    if(d<r.r*r.r)h=Math.max(h,r.y+Math.sqrt(r.r*r.r-d));
+  }
+  return h;
+}
+// 岩に重ならない位置へ横に押し出す
+function avoid(x,z,pad,noWalls){
+  const heavy=items.filter(it=>it.m>4&&it!==held).map(it=>({x:it.p.x,y:it.p.y,z:it.p.z,r:it.r}));
+  for(const r of[...rocks,...heavy]){
+    const g=inside?floorY(Math.max(0,Z0-r.z)):0;
+    if(r.y+r.r<g+CLIMB||r.y-r.r>g+1.3)continue;
+    const dx=x-r.x,dz=z-r.z,l=Math.hypot(dx,dz),min=r.r*.9+pad;
+    if(l<min&&l>0){x=r.x+dx/l*min;z=r.z+dz/l*min}
+  }
+  for(const[x0,x1,z0,z1,y0]of noWalls?[]:walls){
+    if(y0>1.3)continue; // 入口の上や屋根の下は歩ける
+    const min=pad+.1, cx=Math.max(x0,Math.min(x1,x)), cz=Math.max(z0,Math.min(z1,z));
+    const dx=x-cx,dz=z-cz,l=Math.hypot(dx,dz);
+    if(l<min&&l>0){x=cx+dx/l*min;z=cz+dz/l*min}
+  }
+  return[x,z];
+}
+const stone=new T.DodecahedronGeometry(1);
+// 世界は区画ごとに作り、遠くなった区画は捨てる
+const CHUNK=32, VIEW=3, chunks=new Map();
+function seeded(a){return()=>{a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t^=t+Math.imul(t^t>>>7,61|t);return((t^t>>>14)>>>0)/4294967296}}
+// ここに区画内の物を追加する。r()は区画ごとに毎回同じ順の乱数。
+// 作ったMeshをsceneに加えて配列で返すと、遠くなった時に自動で捨てられる
+function makeChunk(cx,cz,r){
+  return[];
+}
+function updateWorld(p,budget){
+  const cx=Math.floor(p.x/CHUNK), cz=Math.floor(p.z/CHUNK);
+  for(const[key,c]of chunks){
+    if(Math.max(Math.abs(c.cx-cx),Math.abs(c.cz-cz))<=VIEW+1)continue;
+    // 形状は捨てる(複数の区画で共有する形状は clone() して使う)
+    for(const m of c.list){scene.remove(m);if(m.geometry)m.geometry.dispose();if(m.dispose)m.dispose()}
+    chunks.delete(key);
+  }
+  // 1回に作る区画数を絞って、カクつきを防ぐ
+  for(let x=cx-VIEW;x<=cx+VIEW;x++)for(let z=cz-VIEW;z<=cz+VIEW;z++){
+    const key=x+','+z;
+    if(budget>0&&!chunks.has(key)){
+      const r=seeded(Math.imul(x,73856093)^Math.imul(z,19349663));
+      chunks.set(key,{cx:x,cz:z,list:makeChunk(x,z,r)});budget--;
+    }
+  }
+  const far=Math.hypot(p.x,p.z-Z0)>200;
+  field.visible=far;field.position.set(p.x,0,p.z);nearGround.forEach(m=>m.visible=!far);
+  hills.position.set(p.x,0,p.z);
+}
+const hill=new T.MeshLambertMaterial({color:0x86b3a0,fog:false}), hills=new T.Group();scene.add(hills);
+for(let i=0;i<24;i++){
+  const a=i/24*6.283,h=16+R()*22;
+  mesh(new T.ConeGeometry(24+R()*14,h,7),hill,Math.cos(a)*160,h/2-1,Math.sin(a)*160,hills);
+}
+
+// 洞窟
+const bump=[...Array(L+1)].map(()=>[...Array(17)].map(()=>R()));
+const arch=scale=>(i,j)=>{
+  const a=j/16*Math.PI, k=scale+(j%16?bump[i][j]*.14:0);
+  return[Math.cos(a)*W*k, floorY(i)+Math.sin(a)*H*k-(j%16?0:.1), Z0-i];
+};
+const tone=(hex,dark)=>(i,j)=>new T.Color(hex).multiplyScalar((.75+bump[i][(j*7)%17]*.4)*(dark?shade(i):1));
+const inner=new T.MeshBasicMaterial({vertexColors:true,side:T.BackSide});
+grid(L,16,arch(1),tone(0x8a7a6a,true),inner);
+grid(BURY+3,16,arch(1.06),tone(0x97928a),new T.MeshLambertMaterial({vertexColors:true}));
+grid(L,8,(i,j)=>[(j/4-1)*W*1.05,floorY(i)+.01,Z0-i],tone(0x9b8260,true),
+  new T.MeshBasicMaterial({vertexColors:true,side:T.DoubleSide}));
+mesh(new T.PlaneGeometry(W*3,H*3),new T.MeshBasicMaterial({color:0x020202}),0,floorY(L),Z0-L);
+// 入口の岩アーチ
+for(let j=0;j<=14;j++){
+  const a=j/14*Math.PI;
+  const m=mesh(stone,lam(j%2?0x8d877d:0xa39c90),Math.cos(a)*(W+.8),Math.sin(a)*(H+.8),Z0-.3);
+  m.scale.set(1+R()*.5,1+R()*.4,1+R()*.5);m.rotation.set(R()*3,R()*3,R()*3);
+  rocks.push({...m.position,r:(m.scale.x+m.scale.z)/2});
+}
+
+// 錆びたトタンの小屋(入口はスタート側)
+const tinMat=new T.MeshLambertMaterial({vertexColors:true,side:T.DoubleSide});
+const tinColors=[0x9a9187,0x8a5a32,0x8a5a32,0x6e4526,0xa4561f,0x4f321e];
+function sheet(w,h){
+  const n=Math.ceil(w/.09), g=new T.PlaneGeometry(w,h,n,3).toNonIndexed(), p=g.attributes.position, c=[];
+  for(let i=0;i<p.count;i++)p.setZ(i,Math.round((p.getX(i)+w/2)/w*n)%2*.06-.03);
+  for(let i=0;i<p.count;i+=6){
+    const k=new T.Color(tinColors[R()*tinColors.length|0]);
+    for(let j=0;j<6;j++)c.push(k.r,k.g,k.b);
+  }
+  g.setAttribute('color',new T.Float32BufferAttribute(c,3));g.computeVertexNormals();
+  return g;
+}
+function wall(x0,x1,z0,z1,h=2.2,y=0){
+  const alongX=x1-x0>z1-z0, w=alongX?x1-x0:z1-z0;
+  const m=mesh(sheet(w,h),tinMat,(x0+x1)/2,y+h/2,(z0+z1)/2);
+  if(!alongX)m.rotation.y=Math.PI/2;
+  walls.push([x0,x1,z0,z1,y,y+h]);
+}
+wall(5.7,5.8,-2.1,1.3);            // 奥
+wall(2.6,5.8,-2.15,-2.05);         // 左右
+wall(2.6,5.8,1.25,1.35);
+wall(2.55,2.65,-2.1,-1.2);         // 入口の両脇
+wall(2.55,2.65,.4,1.3);
+wall(2.55,2.65,-1.2,.4,.25,1.95);  // 入口の上
+const roof=mesh(sheet(3.8,3.9),tinMat,4.15,2.32,-.4);
+roof.rotation.set(-Math.PI/2,.08,0);
+walls.push([2.25,6.05,-2.35,1.55,2.29,2.35,.08,4.15]);
+
+// カメ
+const turtle=new T.Group(), body=new T.Group();turtle.add(body);scene.add(turtle);
+// 汚れたブリキ:面ごとに茶色と錆をまだらに塗る
+const rust=new T.MeshLambertMaterial({vertexColors:true}), eye=lam(0x140d08);
+const stains=[0x8a5a32,0x8a5a32,0x6e4526,0x9c7248,0x4f321e,0xa4561f,0x8d7f6c];
+function tin(geo,x,y,z,p){
+  const g=geo.index?geo.toNonIndexed():geo.clone(),c=[];
+  for(let i=0;i<g.attributes.position.count;i+=3){
+    const k=new T.Color(stains[R()*stains.length|0]);
+    for(let v=0;v<3;v++)c.push(k.r,k.g,k.b);
+  }
+  g.setAttribute('color',new T.Float32BufferAttribute(c,3));
+  return mesh(g,rust,x,y,z,p);
+}
+// 関節は点、骨は長さが変わらないつながり
+const S=.65, V=(x,y,z)=>new T.Vector3(x,y,z);
+// [左右,高さ,前後, 基準の姿勢へ戻る力]
+const rest=[[0,1.1,0,.22],[0,1.75,0,.2],[0,2.32,0,.07],
+ [-.19,1.1,0,.2],[.19,1.1,0,.2],[-.19,.58,.47,.05],[.19,.58,.47,.05],[-.19,.06,0,.3],[.19,.06,0,.3],
+ [-.34,1.75,0,.14],[.34,1.75,0,.14],[-.74,1.4,-.3,.035],[.74,1.4,-.3,.035],[-.6,1.5,.28,.014],[.6,1.5,.28,.014]];
+// 各点が1回で戻れる距離の上限(＝力の限界)。小さくするほど非力になる
+const MAX=[.025,.025,.012,.025,.025,.012,.012,.03,.03,.018,.018,.008,.008,.006,.006];
+const P=rest.map(()=>({p:V(0,0,0),o:V(0,0,0)}));
+const links=[[0,1],[1,2],[0,3],[0,4],[3,4],[1,9],[1,10],[9,10],[0,9],[0,10],[1,3],[1,4],[3,9],[4,10],[4,9],[3,10],
+ [3,5],[5,7],[4,6],[6,8],[9,11],[11,13],[10,12],[12,14]].map(([a,b])=>[a,b,V(...rest[a]).distanceTo(V(...rest[b]))*S]);
+const unit=new T.CylinderGeometry(1,1,1,9,3), ballG=new T.IcosahedronGeometry(1,0);
+const bones=[[0,1,.2],[1,2,.05],[3,4,.14],[9,10,.08],...links.slice(16).map(([a,b])=>[a,b,.055])].map(([a,b,r])=>({a,b,r:r*S,m:tin(unit,0,0,0,scene)}));
+const balls=[0,3,4,5,6,9,10,11,12,13,14].map(i=>{const m=tin(ballG,0,0,0,scene);m.scale.setScalar((i>12?.14:.11)*S);return[i,m]});
+const head=new T.Group();scene.add(head);head.scale.setScalar(S);
+tin(new T.CylinderGeometry(.36,.34,.56,9,3),0,0,0,head);
+tin(new T.CylinderGeometry(.1,.4,.16,9,1),0,.36,0,head);
+for(const x of[-.15,.15]){const e=mesh(ballG,eye,x,.03,.34,head);e.scale.set(.085,.11,.055)}
+const feet=[7,8].map(i=>[i,tin(new T.BoxGeometry(.22*S,.12*S,.42*S),0,0,0,scene)]);
+const mats=[rust,eye].map(m=>[m,m.color.clone()]);
+
+const H_=1/60, lastRoot=V(0,0,0), carry=V(0,0,0), t=V(0,0,0), v=V(0,0,0);
+let acc=0, started=false;
+const STEP=1.1, F=[V(0,0,0),V(0,0,0)], from=V(0,0,0), pins=[V(0,0,0),V(0,0,0)];
+let walking=false, u=0, swing=0, pace=1, len=STEP/2, reach=STEP/2;
+const aim=(k,ahead)=>{const a=heading, x=(k?.19:-.19)*S, p=turtle.position;
+  const v=V(p.x+Math.sin(a)*ahead+Math.cos(a)*x,0,p.z+Math.cos(a)*ahead-Math.sin(a)*x);
+  [v.x,v.z]=avoid(v.x,v.z,.08);return v};
+// 後ろに残っている方の足を次に出す
+function liftFoot(){
+  const d=V(Math.sin(heading),0,Math.cos(heading));
+  swing=F[0].dot(d)<=F[1].dot(d)?0:1;from.copy(F[swing]);
+}
+const ground=p=>height(p.x,p.z)+.04;
+function target(i){
+  let[x,y,z]=rest[i];const side=x<0?0:1, q=phase+side*Math.PI;
+  const a=turtle.rotation.y, c=Math.cos(a), n=Math.sin(a);
+  if(i===5||i===6){const hip=target(i-2).clone();return hip.add(target(i+2)).multiplyScalar(.5).add(V(n*.47*S,0,c*.47*S))}
+  if(i===7||i===8){
+    const k=i-7;
+    if(!walking||k!==swing){t.copy(F[k]);t.y=ground(t);return t}
+    t.copy(from).lerp(aim(k,(1-u)*len+reach),u*u*(3-2*u));t.y=ground(t)+Math.sin(u*Math.PI)*.3;return t;
+  }
+  y+=Math.abs(Math.sin(phase))*.1*amp;
+  const low=i===0||i===3||i===4;y-=crouch*(low?.45:.9);z+=crouch*(low?-.1:.75);
+  if(i<3)x+=Math.sin(phase)*.08*amp;
+  if(i>10)z-=Math.sin(q)*(i>12?.55:.3)*amp;
+  if(held&&held.m>4&&i>8&&i<13){ // 重い岩をひねろうとして、肩と肘を動かす
+    const s=rest[i][0]<0?-1:1;
+    z+=s*hand.x*.3;
+    if(i>10){y+=s*hand.x*.3+hand.y*.3;x+=hand.x*.2}
+  }
+  return t.set((x*c+z*n)*S,y*S,(z*c-x*n)*S).add(turtle.position);
+}
+// 赤い四角形:触れると吹き飛んで脱力し、少ししてから立ち上がる
+const BOMB=.3, bomb=mesh(new T.BoxGeometry(BOMB*2,BOMB*2,BOMB*2),new T.MeshBasicMaterial({color:0xe01818}),2.2,BOMB,-2.5);
+const LIMP=4, RISE=1.3; // 倒れている秒数、起き上がる秒数
+let down=0, rise=1, armed=true; // down:脱力の残り時間 rise:力の戻り具合(0〜1)
+const touchesBomb=()=>P.some(q=>['x','y','z'].every(k=>Math.abs(q.p[k]-bomb.position[k])<BOMB+.08));
+function blast(){
+  let dx=P[0].p.x-bomb.position.x, dz=P[0].p.z-bomb.position.z;
+  const l=Math.hypot(dx,dz)||1;dx/=l;dz/=l;
+  P.forEach(q=>{ // 高い所ほど強く飛ばして、体を回転させる
+    const k=.7+Math.max(0,q.p.y-turtle.position.y)*.45;
+    q.o.set(q.p.x-dx*.35*k-(R()-.5)*.03, q.p.y-.3-(R()-.5)*.03, q.p.z-dz*.35*k-(R()-.5)*.03);
+  });
+  down=LIMP;rise=0;armed=false;walking=false;crouch=0;handUp();held=null;
+}
+// 脱力中の点が壁や洞窟の外へ抜けないようにする
+const BOUNCE_WALL=.3;
+function keepOut(q){
+  let{x,z}=q.p;const d=Z0-z;
+  if(inside){if(d>0){x=T.MathUtils.clamp(x,-W+.6,W-.6);z=Math.max(z,Z0-L+1)}}
+  else if(d>0&&d<BURY&&Math.abs(x)<W+1){if(Z0-q.o.z<=0)z=q.o.z;else x=q.o.x}
+  [x,z]=avoid(x,z,.05,true);
+  if(x!==q.p.x)q.p.x=q.o.x=x;
+  if(z!==q.p.z)q.p.z=q.o.z=z;
+  // 速くてもすり抜けないように、直前の位置から少しずつたどって壁を調べる
+  const move=q.p.clone().sub(q.from), steps=Math.max(1,Math.ceil(move.length()/.06));
+  for(let i=1;i<=steps;i++){
+    const at=q.from.clone().addScaledVector(move,i/steps), w=boxHit(at,.1);
+    if(!w)continue;
+    at.addScaledVector(w.n,w.depth);
+    const vn=move.dot(w.n);
+    if(vn<0)move.addScaledVector(w.n,-vn*(1+BOUNCE_WALL));
+    q.p.copy(at);q.o.copy(at).addScaledVector(move,-.95/(1+BOUNCE_WALL));break;
+  }
+}
+// 倒れた向きを保ったまま起き上がる
+function startRise(){
+  const x=P[10].p.x-P[9].p.x, z=P[10].p.z-P[9].p.z;
+  if(Math.hypot(x,z)>.05)turtle.rotation.y=heading=Math.atan2(-z,x);
+  F.forEach((f,k)=>f.copy(aim(k,0)));
+}
+// 脱力中も残る筋肉の張り [点a,点b,硬さ,これより縮まない割合]
+const muscle=[[0,2,.03,.85],[2,9,.02,.7],[2,10,.02,.7],[1,11,.004,.5],[1,12,.004,.5],[9,13,.006,.45],[10,14,.006,.45],
+ [0,5,.01,.6],[0,6,.01,.6],[3,7,.008,.55],[4,8,.008,.55],[5,6,.006,.5],[7,8,.004,.4]]
+ .map(([a,b,k,m])=>[a,b,k,m,V(...rest[a]).distanceTo(V(...rest[b]))*S]);
+// 各点の太さ(地面にめり込まない高さ)
+const RAD=[.14,.14,.22,.1,.1,.07,.07,.04,.04,.09,.09,.07,.07,.09,.09];
+function keepTone(){
+  for(const[a,b,k,m,len]of muscle){
+    v.copy(P[b].p).sub(P[a].p);const d=v.length()||1;
+    const to=d<len*m?len*m:d+(len-d)*k;
+    v.multiplyScalar((d-to)/d*.5);P[a].p.add(v);P[b].p.sub(v);
+  }
+}
+// 軽い物は形に沿った点で当たりを取る剛体。速度は p-o、回転は w(1ステップ分)
+const SUB=4, REST=.35, FRIC=.5; // 分割数、跳ね返り、摩擦
+const itemQ=new T.Quaternion();
+function shape(it){
+  if(it.sh)return it.sh;
+  const pts=[], balls=[];
+  if(it.long){ // 棒:軸(メッシュのy軸)に沿って並べる
+    for(let i=0;i<9;i++){const y=-.6+i*.15, rad=.08-.02*(i/8);pts.push([V(0,y,0),rad]);balls.push([V(0,y,0),rad])}
+  }else{ // 石:見た目の頂点そのもの
+    const a=stone.attributes.position, seen=new Set();
+    for(let i=0;i<a.count;i++){const q=V(a.getX(i),a.getY(i),a.getZ(i)), k=q.toArray().map(n=>n.toFixed(3)).join();
+      if(!seen.has(k)){seen.add(k);pts.push([q.multiplyScalar(it.r),0])}}
+    balls.push([V(0,0,0),it.r*.9]);
+  }
+  const I=it.long?V(1/.12,1/.004,1/.12):V(1,1,1).multiplyScalar(1/(.4*it.r*it.r));
+  return it.sh={pts,balls,I,w:V(0,0,0),vel:V(0,0,0)};
+}
+const spin=(it,x)=>x.applyQuaternion(itemQ.copy(it.mo.quaternion).invert()).multiply(it.sh.I).applyQuaternion(it.mo.quaternion);
+const speedAt=(it,r)=>it.sh.w.clone().cross(r).add(it.sh.vel);
+const give=(it,r,n)=>1+n.dot(spin(it,r.clone().cross(n)).cross(r)); // その点の動きにくさの逆数
+function impulse(it,r,j){it.sh.vel.add(j);it.sh.w.add(spin(it,r.clone().cross(j)))}
+// 相手が動かない物(地面・岩・壁・箱)との衝突
+function hitStatic(it,r,n,depth){
+  it.p.addScaledVector(n,depth);
+  const vn=speedAt(it,r).dot(n);if(vn>=0)return;
+  const jn=-(1+(vn<-.008?REST:0))*vn/give(it,r,n);impulse(it,r,n.clone().multiplyScalar(jn));
+  const tan=speedAt(it,r);tan.addScaledVector(n,-tan.dot(n));const l=tan.length();
+  if(l>1e-6){tan.divideScalar(l);impulse(it,r,tan.multiplyScalar(-Math.min(l/give(it,r,tan),FRIC*jn)))}
+}
+function hitWorld(it){
+  for(const[local,rad]of it.sh.pts){
+    const r=local.clone().applyQuaternion(it.mo.quaternion), at=()=>r.clone().add(it.p);
+    let c=at();const d=Z0-c.z, g=(d>0&&Math.abs(c.x)<W?floorY(d):0)+rad;
+    if(c.y<g)hitStatic(it,r,V(0,1,0),g-c.y);
+    for(const k of[...rocks,...items.filter(o=>o.m>4&&o!==held).map(o=>({...o.p,r:o.r}))]){
+      c=at();const n=c.sub(V(k.x,k.y,k.z)), l=n.length();
+      if(l&&l<k.r*.92+rad)hitStatic(it,r,n.divideScalar(l),k.r*.92+rad-l);
+    }
+    const w=boxHit(at(),rad+.04);if(w)hitStatic(it,r,w.n,w.depth);
+    c=at().sub(bomb.position);const m=BOMB+rad, over=['x','y','z'].map(k=>m-Math.abs(c[k]));
+    if(over.every(o=>o>0)){const i=over.indexOf(Math.min(...over)), n=V(0,0,0);n.setComponent(i,Math.sign(c.getComponent(i))||1);hitStatic(it,r,n,over[i])}
+  }
+}
+// 軽い物どうし。持っている物は動かず、相手だけを押す
+function hitPair(a,b){
+  for(const[la,ra]of a.sh.balls)for(const[lb,rb]of b.sh.balls){
+    const x=la.clone().applyQuaternion(a.mo.quaternion), y=lb.clone().applyQuaternion(b.mo.quaternion);
+    const n=x.clone().add(a.p).sub(y).sub(b.p), l=n.length();if(!l||l>=ra+rb)continue;
+    n.divideScalar(l);
+    const wa=a===held?0:1/a.m, wb=b===held?0:1/b.m, sum=wa+wb;if(!sum)continue;
+    a.p.addScaledVector(n,(ra+rb-l)*wa/sum);b.p.addScaledVector(n,-(ra+rb-l)*wb/sum);
+    const vn=speedAt(a,x).sub(speedAt(b,y)).dot(n);if(vn>=0)continue;
+    const j=-(1+REST)*vn/(wa*give(a,x,n)+wb*give(b,y,n));
+    if(wa)impulse(a,x,n.clone().multiplyScalar(j*wa));
+    if(wb)impulse(b,y,n.clone().multiplyScalar(-j*wb));
+  }
+}
+function itemStep(){
+  const light=items.filter(it=>it.m<=4);
+  for(const it of items){
+    const sh=shape(it);sh.vel.copy(it.p).sub(it.o);
+    if(it===held){sh.w.set(0,0,0);continue}
+    if(it.m>4){ // 重い岩は今まで通り地面を引きずる
+      sh.vel.multiplyScalar(.99);it.o.copy(it.p);it.p.add(sh.vel);
+      [it.p.x,it.p.z]=avoid(it.p.x,it.p.z,it.r);
+      it.p.y=it.o.y=height(it.p.x,it.p.z)+it.r;it.o.lerp(it.p,.7);continue;
+    }
+    sh.vel.multiplyScalar(.997);sh.vel.y-=15*H_*H_;sh.w.multiplyScalar(.99);
+  }
+  for(let n=0;n<SUB;n++){
+    for(const it of light)if(it!==held){
+      const {vel,w}=it.sh, angle=w.length();
+      it.p.addScaledVector(vel,1/SUB);
+      if(angle>1e-6)it.mo.quaternion.premultiply(itemQ.setFromAxisAngle(w.clone().divideScalar(angle),angle/SUB)).normalize();
+      hitWorld(it);
+    }
+    light.forEach((a,i)=>light.slice(i+1).forEach(b=>hitPair(a,b)));
+  }
+  for(const it of light)if(it!==held){
+    if(it.sh.vel.length()<.006&&it.sh.w.length()<.04){it.sh.w.multiplyScalar(.85);it.sh.vel.x*=.85;it.sh.vel.z*=.85}
+    it.o.copy(it.p).sub(it.sh.vel);
+  }
+}
+function simulate(){
+  if(down>0){
+    down-=H_;
+    const nx=P[0].p.x, nz=P[0].p.z;
+    if(inside&&Z0-nz<=0)inside=false;
+    else if(!inside&&Z0-nz>0&&Z0-nz<BURY&&Math.abs(nx)<W-.8)inside=true;
+    turtle.position.x=nx;turtle.position.z=nz;
+    F.forEach(f=>f.set(nx,0,nz));
+    if(down<=0)startRise();
+  }else if(rise<1)rise=Math.min(1,rise+H_/RISE);
+  else if(!armed){if(!touchesBomb())armed=true}
+  else if(touchesBomb())blast();
+  const limp=down>0;
+  // 体全体の移動分は減衰させず、揺れだけを減衰させる
+  carry.copy(turtle.position).sub(lastRoot);lastRoot.copy(turtle.position);
+  P.forEach((q,i)=>{
+    if(limp)v.copy(q.p).sub(q.o).multiplyScalar(.985);
+    else v.copy(q.p).sub(q.o).sub(carry).multiplyScalar(.9).add(carry);
+    q.o.copy(q.p);q.p.add(v);q.p.y-=15*H_*H_;
+    if(!limp)q.p.add(v.copy(target(i)).sub(q.p).multiplyScalar(rise*rest[i][3]*(i>10&&(hand.on||held)&&!(i<13&&held&&held.m>4)?.15:1)).clampLength(0,MAX[i]));
+  });
+  if(!limp&&rise>=1)handStep();
+  if(!limp)pins.forEach((p,k)=>{ // 起き上がり中は足を少しずつ引き寄せる
+    if(rise<1)p.copy(P[7+k].p).add(v.copy(target(7+k)).sub(P[7+k].p).clampLength(0,.01+rise*.05));
+    else p.copy(target(7+k));
+  });
+  // 制約をかける前の、体全体の落下の速さ
+  const BOUNCE=.7, fall=P.map(q=>q.p.y-q.o.y), hit=[];
+  if(limp)P.forEach(q=>q.from=q.o.clone()); // このステップを始める前の位置
+  for(let n=0;n<8;n++){
+    for(const[a,b,len]of links){
+      v.copy(P[b].p).sub(P[a].p);const d=v.length()||1;
+      v.multiplyScalar((d-len)/d*.5);P[a].p.add(v);P[b].p.sub(v);
+    }
+    if(limp)keepTone();
+    P.forEach((q,i)=>{
+      const g=limp||rise<1?height(q.p.x,q.p.z)+RAD[i]:ground(q.p);
+      if(q.p.y>=g)return;
+      q.p.y=g;hit[i]=true;
+      if(!limp){q.o.x=q.p.x;q.o.z=q.p.z;return}
+      // 脱力中は少し滑って、強く落ちた時は小さく弾む
+      q.o.x+=(q.p.x-q.o.x)*.04;q.o.z+=(q.p.z-q.o.z)*.04;
+    });
+    for(const q of P)for(const r of rocks){
+      v.set(q.p.x-r.x,q.p.y-r.y,q.p.z-r.z);const l=v.length();
+      const min=r.r+(limp?RAD[P.indexOf(q)]:0);
+      if(l&&l<min){
+        q.p.addScaledVector(v,(min-l)/l);
+        if(!limp)continue;
+        v.divideScalar(l); // 岩の面で跳ね返す
+        const vn=(q.p.x-q.o.x)*v.x+(q.p.y-q.o.y)*v.y+(q.p.z-q.o.z)*v.z;
+        if(vn<-.03)q.o.addScaledVector(v,vn*(1+BOUNCE));
+      }
+    }
+    for(const it of items)if(it.m>4)for(let i=0;i<13;i++){
+      v.copy(P[i].p).sub(it.p);const l=v.length();
+      if(l&&l<it.r)P[i].p.addScaledVector(v,(it.r-l)/l);
+    }
+    if(limp)P.forEach(keepOut);
+    else pins.forEach((p,k)=>P[7+k].p.copy(p));
+  }
+  // 点ごとにボールと同じく、ぶつかった速さに比例して跳ね返る
+  if(limp)P.forEach((q,i)=>{if(hit[i]&&fall[i]<-.03)q.o.y=q.p.y+fall[i]*BOUNCE});
+  if(!limp&&rise>=1)holdStep();
+  itemStep();
+}
+const up=V(0,1,0), right=V(0,0,0), axis=V(0,0,0), fwd=V(0,0,0), basis=new T.Matrix4();
+const bodyQ=new T.Quaternion();
+// 上方向と右方向から、ねじれも含めた向きを作る
+function orient(q,top,side){
+  axis.copy(top).normalize();fwd.crossVectors(side,axis).normalize();right.crossVectors(axis,fwd);
+  q.setFromRotationMatrix(basis.makeBasis(right,axis,fwd));
+}
+function draw(){
+  // 胴体の向きは肩と腰の両方から決める
+  orient(bodyQ,v.copy(P[1].p).sub(P[0].p),t.copy(P[10].p).sub(P[9].p).add(P[4].p).sub(P[3].p));
+  for(const{a,b,r,m}of bones){
+    axis.copy(P[b].p).sub(P[a].p);const len=axis.length();
+    m.position.copy(P[a].p).addScaledVector(axis,.5);m.scale.set(r,len,r);
+    if(a===0&&b===1)m.quaternion.copy(bodyQ); // 胴体はねじれも反映
+    else m.quaternion.setFromUnitVectors(up,axis.normalize());
+  }
+  for(const[i,m]of balls){m.position.copy(P[i].p);if([0,3,4,9,10].includes(i))m.quaternion.copy(bodyQ)}
+  for(const[i,m]of feet){
+    m.position.copy(P[i].p);
+    if(down>0||rise<1)orient(m.quaternion,v.copy(P[i-2].p).sub(P[i].p),t.copy(P[4].p).sub(P[3].p)); // 倒れている間はすねに付いて回る
+    else m.rotation.set(0,turtle.rotation.y,0);
+  }
+  axis.copy(P[2].p).sub(P[1].p).normalize();
+  right.copy(P[10].p).sub(P[9].p);fwd.crossVectors(right,axis).normalize();right.crossVectors(axis,fwd);
+  head.position.copy(P[2].p);head.quaternion.setFromRotationMatrix(basis.makeBasis(right,axis,fwd));
+}
+
+// 掴める物:小石、棒、重い岩(m=重さ)
+const items=[[-1,-3,.13,.3],[-.4,-3.6,.13,.3],[-1.5,-4,.13,.3],[1.5,-3.5,.08,1.2,1],[2.5,-7,.45,12]].map(([x,z,r,m,long])=>{
+  const mo=mesh(long?new T.CylinderGeometry(.06,.08,1.2,6):stone,lam(long?0x8b5a2b:m>4?0x6f6a72:0xc9c2b0));
+  if(long)mo.rotation.z=Math.PI/2;else mo.scale.setScalar(r);
+  return{p:V(x,r,z),o:V(x,r,z),r,m,long,mo};
+});
+const hand={on:false,x:0,y:0}, goal=V(0,0,0), axisX=V(1,0,0);
+let held=null, crouch=0;
+const wrap=a=>Math.atan2(Math.sin(a),Math.cos(a));
+const handMag=()=>Math.hypot(hand.x,hand.y);
+// 左右:体を基準に手を向ける方向(最大で真横) 上下:手の高さ
+const handYaw=()=>turtle.rotation.y-hand.x*Math.PI/2;
+const handY=()=>.9+hand.y*.7;
+// 左右の手が重ならないよう、狙う点を手ごとに横へずらす
+const GAP=.16, side=V(0,0,0);
+const spread=(c,i)=>{
+  const a=handYaw(), s=i===13?-GAP:GAP;
+  return side.set(c.x+Math.cos(a)*s,c.y,c.z-Math.sin(a)*s);
+};
+// 手の球が物の表面に触れているか(棒は線分として判定)
+const HAND=.14*S, ax=V(0,0,0), near=V(0,0,0);
+function touches(h,it){
+  if(!it.long)return h.distanceTo(it.p)<it.r+HAND;
+  ax.copy(up).applyQuaternion(it.mo.quaternion);
+  const k=Math.max(-.6,Math.min(.6,near.copy(h).sub(it.p).dot(ax)));
+  return near.copy(it.p).addScaledVector(ax,k).distanceTo(h)<.08+HAND;
+}
+function handStep(){
+  let low=0;
+  if(held){
+    if(held.m>4)low=(.9-held.p.y+turtle.position.y)/.8;
+    else{ // 軽い物はスティックに合わせて手を動かす
+      const a=handYaw(),q=turtle.position,reach=.55;
+      goal.set(q.x+Math.sin(a)*reach,q.y+handY(),q.z+Math.cos(a)*reach);
+      low=(.9-handY())/.8;
+      for(const i of[13,14])P[i].p.add(v.copy(spread(goal,i)).sub(P[i].p).multiplyScalar(.25).clampLength(0,.06));
+    }
+  }
+  else if(hand.on){
+    const a=handYaw(), p=turtle.position, reach=.7;
+    goal.set(p.x+Math.sin(a)*reach,p.y+handY(),p.z+Math.cos(a)*reach);
+    let best=1.5;
+    // スティックが中央か下の時は、近くの物へ手を伸ばす
+    if(handMag()<=.15||hand.y<-.5)for(const it of items){
+      const dx=it.p.x-p.x,dz=it.p.z-p.z,d=Math.hypot(dx,dz);
+      if(d<best&&(handMag()<=.15||Math.abs(wrap(Math.atan2(dx,dz)-a))<1)){best=d;goal.copy(it.p)}
+    }
+    low=(.9-goal.y+p.y)/.8;
+    for(const i of[13,14]){
+      P[i].p.add(v.copy(spread(goal,i)).sub(P[i].p).multiplyScalar(.2).clampLength(0,.022));
+      const it=items.find(it=>touches(P[i].p,it));
+      if(it){held=it;break}
+    }
+  }
+  crouch+=(Math.max(0,Math.min(1,low))-crouch)*.12;
+}
+// 両手の並びと胸から手への向きで、持ち手の姿勢を作る
+const gm4=new T.Matrix4(), gx=V(0,0,0), gy=V(0,0,0), gz=V(0,0,0);
+function handFrame(a,b){
+  gx.copy(b).sub(a).normalize();
+  gz.copy(a).add(b).multiplyScalar(.5).sub(P[1].p);
+  gy.crossVectors(gz,gx).normalize();gz.crossVectors(gx,gy);
+  return new T.Quaternion().setFromRotationMatrix(gm4.makeBasis(gx,gy,gz));
+}
+// 掴んだ瞬間に、物の表面の持つ位置を決めて覚える
+function takeGrip(it){
+  const q=it.mo.quaternion, p=turtle.position, heavy=it.m>4;
+  const a=heavy?Math.atan2(p.x-it.p.x,p.z-it.p.z):turtle.rotation.y;
+  const across=V(Math.cos(a),0,-Math.sin(a)).multiplyScalar(heavy?-1:1);
+  if(it.long){const axis=up.clone().applyQuaternion(q);across.copy(axis.multiplyScalar(axis.dot(across)<0?-1:1))}
+  const at=[-1,1].map(s=>{
+    const o=across.clone().multiplyScalar(s*(heavy?GAP:it.long?GAP:it.r+.03));
+    if(heavy)o.add(V(Math.sin(a),0,Math.cos(a)).multiplyScalar(it.r*.9));
+    return o.add(it.p);
+  });
+  const inv=q.clone().invert();
+  return{n:0,local:at.map(w=>w.clone().sub(it.p).applyQuaternion(inv)),
+    frame:handFrame(at[0],at[1]).invert().multiply(q),yaw:a};
+}
+const at=[V(0,0,0),V(0,0,0)], pull=V(0,0,0);
+function holdStep(){
+  for(const it of items)if(it!==held)it.grip=null;
+  if(!held)return;
+  const it=held, g=it.grip||(it.grip=takeGrip(it)), q=it.mo.quaternion, hs=[P[13].p,P[14].p];
+  const place=()=>g.local.forEach((l,k)=>at[k].copy(l).applyQuaternion(q).add(it.p));
+  it.o.copy(it.p);
+  if(g.n<10){ // 最初の少しの間は、持つ位置まで手を寄せる
+    g.n++;place();hs.forEach((h,k)=>h.lerp(at[k],g.n/10));return;
+  }
+  if(it.m>4){
+    place();
+    pull.set(0,0,0);hs.forEach((h,k)=>pull.add(h).sub(at[k]));
+    it.p.x+=pull.x*.12;it.p.z+=pull.z*.12;
+  }else{
+    // 向きはスティックが指す両手の位置から決める(左右は90°まで届く)
+    q.slerp(handFrame(spread(goal,13).clone(),spread(goal,14).clone()).multiply(g.frame),.3);
+    it.p.set(0,0,0);hs.forEach((h,k)=>it.p.add(h).sub(at[k].copy(g.local[k]).applyQuaternion(q)));
+    it.p.multiplyScalar(.5);
+  }
+  // 持っている物も壁で止める
+  const w=boxHit(it.p,it.r+.04);if(w)it.p.addScaledVector(w.n,w.depth);
+  // 離れすぎた分は引きずり、体の中には入れない
+  const dx=it.p.x-turtle.position.x,dz=it.p.z-turtle.position.z,d=Math.hypot(dx,dz);
+  const max=.7+it.r, min=it.m>4?it.r+.25:0, to=Math.max(min,Math.min(max,d));
+  if(d&&to!==d){it.p.x+=dx/d*(to-d);it.p.z+=dz/d*(to-d)}
+  const ground=height(it.p.x,it.p.z)+it.r;
+  if(it.p.y<ground||it.m>4)it.p.y=ground;
+  if(it.m>4){ // 岩は引きずられる向きが変わった分だけ水平に回る
+    const y=Math.atan2(turtle.position.x-it.p.x,turtle.position.z-it.p.z);
+    q.premultiply(new T.Quaternion().setFromAxisAngle(up,wrap(y-g.yaw)));g.yaw=y;
+  }
+  place();hs.forEach((h,k)=>h.copy(at[k]));
+}
+function drawItems(){
+  for(const it of items)it.mo.position.copy(it.p);
+}
+// 右半分のスティック:手。離すと放す
+const base2=document.getElementById('base').cloneNode(), knob2=document.getElementById('knob').cloneNode();
+document.body.append(base2,knob2);
+base2.style.borderRadius='16%'; // 可動範囲に合わせて角丸の四角に
+let ht=null;
+addEventListener('pointerdown',e=>{
+  if(ht||e.clientX<innerWidth/2)return;
+  ht={id:e.pointerId,x:e.clientX,y:e.clientY};hand.on=true;trail=[[performance.now(),0]];
+  place(base2,ht.x,ht.y);place(knob2,ht.x,ht.y);document.getElementById('hint').style.opacity=0;
+});
+addEventListener('pointermove',e=>{
+  if(!ht||e.pointerId!==ht.id)return;
+  let x=e.clientX-ht.x,y=e.clientY-ht.y;const m=55;
+  // 上下と左右を別々に制限(斜めなら両方100%になる)
+  x=Math.max(-m,Math.min(m,x));y=Math.max(-m,Math.min(m,y));
+  hand.x=x/m;hand.y=-y/m;place(knob2,ht.x+x,ht.y+y);
+  trail.push([performance.now(),hand.y]);if(trail.length>60)trail.shift();
+});
+// 投げる:離す直前の短い間に、スティックを上下に振った分が前へ飛ぶ力になる
+const SWING=180, THROW=.11; // 振りを見る時間(ミリ秒)、投げる強さ
+let trail=[]; // [時刻,上下の位置]
+function throwHeld(){
+  if(!held||held.m>4||down>0)return;
+  const since=performance.now()-SWING;
+  let top=hand.y, bottom=hand.y;
+  trail.forEach(([t,y],i)=>{if(t>=since||!trail[i+1]||trail[i+1][0]>=since){top=Math.max(top,y);bottom=Math.min(bottom,y)}});
+  const fell=top-hand.y, rose=hand.y-bottom, power=Math.max(fell,rose); // 上下に振った幅(最大2)
+  if(power<.4)return;
+  const a=handYaw(), f=power*THROW, it=held;
+  const lifted=Math.max(0,it.p.y-it.o.y); // 手を振り上げた勢い(今まで通りの上向きの力)
+  it.p.y=Math.max(it.p.y,turtle.position.y+1.1); // 手が下がっていても、胸の高さから放つ
+  it.o.set(it.p.x-Math.sin(a)*f, it.p.y-(rose>fell?.1:.05)-lifted, // 下から上は山なりに飛ばす
+    it.p.z-Math.cos(a)*f);
+}
+function handUp(e){
+  if(!ht||(e&&e.pointerId!==undefined&&e.pointerId!==ht.id))return;
+  throwHeld();
+  ht=held=null;hand.on=false;hand.x=hand.y=0;base2.style.display=knob2.style.display='none';
+}
+addEventListener('pointerup',handUp);addEventListener('pointercancel',handUp);addEventListener('blur',()=>handUp());
+
+// 入力
+const base=document.getElementById('base'),knob=document.getElementById('knob'),hint=document.getElementById('hint');
+let touch=null, camYaw=Math.PI, heading=Math.PI;
+const stick={x:0,y:0}, keys={};
+function place(el,x,y){el.style.display='block';el.style.left=x+'px';el.style.top=y+'px'}
+addEventListener('pointerdown',e=>{
+  if(touch||e.clientX>=innerWidth/2)return;
+  touch={id:e.pointerId,x:e.clientX,y:e.clientY};
+  place(base,touch.x,touch.y);place(knob,touch.x,touch.y);hint.style.opacity=0;
+});
+addEventListener('pointermove',e=>{
+  if(!touch||e.pointerId!==touch.id)return;
+  let x=e.clientX-touch.x,y=e.clientY-touch.y;const l=Math.hypot(x,y),m=55;
+  if(l>m){x*=m/l;y*=m/l}
+  stick.x=x/m;stick.y=-y/m;place(knob,touch.x+x,touch.y+y);
+});
+function release(e){
+  if(e&&touch&&e.pointerId!==touch.id)return;
+  touch=null;stick.x=stick.y=0;base.style.display=knob.style.display='none';
+}
+addEventListener('pointerup',release);addEventListener('pointercancel',release);
+addEventListener('contextmenu',e=>e.preventDefault());
+const arrows=/^(Arrow|Key[WASD])/;
+addEventListener('keydown',e=>{
+  if(!arrows.test(e.code))return;
+  e.preventDefault();
+  keys[e.code]=1;hint.style.opacity=0;
+});
+addEventListener('keyup',e=>keys[e.code]=0);
+addEventListener('blur',()=>{for(const k in keys)keys[k]=0;release()});
+
+function resize(){
+  renderer.setSize(innerWidth,innerHeight);
+  cam.aspect=innerWidth/innerHeight;
+  cam.fov=cam.aspect<1?72:56;cam.updateProjectionMatrix();
+}
+addEventListener('resize',resize);resize();
+
+let inside=false, phase=0, amp=0, last=performance.now();
+const pos=turtle.position, look=new T.Vector3(0,1,0), want=new T.Vector3();
+function confine(v){
+  const d=Z0-v.z;
+  if(inside){
+    if(d>-1){
+      v.x=T.MathUtils.clamp(v.x,-W+1.3,W-1.3);
+      v.z=Math.max(v.z,Z0-L+1);
+      v.y=Math.min(v.y,floorY(Math.max(0,Z0-v.z))+H-1.2);
+    }
+  }else if(d>-1&&d<BURY&&Math.abs(v.x)<W+2)v.y=Math.max(v.y,floorY(Math.max(0,d))+H+2);
+}
+// 重い時は解像度を下げ、余裕があれば戻す
+const MAXR=Math.min(devicePixelRatio,1.5);let ratio=MAXR, spent=0, count=0, warm=3, slow=0; // warm:起動直後は測らない秒数
+const AUTO_RES=true; // trueにすると、重い時に解像度を自動で下げる
+function tune(dt){
+  if(!AUTO_RES)return;
+  if(warm>0){warm-=dt;return} // この間は重さを計らない
+  spent+=dt;if(++count<90)return;
+  const avg=spent/count;spent=count=0;
+  slow=avg>1/45?slow+1:0; // 2回続けて遅い時だけ下げる
+  const next=slow>=2?Math.max(.75,ratio-.25):avg<1/57?Math.min(MAXR,ratio+.25):ratio;
+  if(next!==ratio){ratio=next;renderer.setPixelRatio(ratio)}
+}
+// 調査用:5秒ごとのfpsを表示し続ける(直近8行)(調べ終わったら消す)
+const fpsBox=document.body.appendChild(document.createElement('div'));
+fpsBox.style.cssText='position:fixed;left:8px;top:calc(8px + env(safe-area-inset-top,0px));z-index:99;padding:6px 8px;background:#000a;color:#fff;font:12px/1.5 monospace;white-space:pre;pointer-events:none';
+let pT0=null,pPrev=0,pN=0,pSum=0,pMax=0,pSec=0;
+function probe(now){
+  if(pT0===null){pT0=pPrev=now;return}
+  const ms=now-pPrev;pPrev=now;pN++;pSum+=ms;pMax=Math.max(pMax,ms);
+  if(now-pT0<(pSec+5)*1000)return;
+  pSec+=5;
+  fpsBox.textContent=(fpsBox.textContent+`${pSec}秒 ${(1000*pN/pSum).toFixed(0)}fps 最長${pMax.toFixed(0)}ms 解像度${ratio}\n`).split('\n').slice(-9).join('\n');
+  pN=pSum=pMax=0;
+}
+function frame(now){
+  const dt=Math.min((now-last)/1000,.05);last=now;
+  let x=stick.x+((keys.KeyD||keys.ArrowRight)?1:0)-((keys.KeyA||keys.ArrowLeft)?1:0);
+  let y=stick.y+((keys.KeyW||keys.ArrowUp)?1:0)-((keys.KeyS||keys.ArrowDown)?1:0);
+  let s=Math.min(1,Math.hypot(x,y));if(s<.12)s=0;
+  if(down>0||rise<1){s=0;walking=false} // 倒れている間は歩けない
+  if(s){
+    const turn=-Math.atan2(x,y);
+    heading=camYaw+turn;pace=Math.max(.55,s);
+    camYaw+=turn*.65*s*dt;
+  }
+  // 一歩踏み出したら着地まで進み切る。足は進んだ距離に合わせて動く
+  if(s||walking){
+    if(!walking){walking=true;u=0;len=reach=STEP/2;liftFoot()}
+    const step=Math.min(4.8*pace*(lift>.08?.6:1)/(held?1+held.m*.25:1)*dt,(1-u)*len);
+    let nx=pos.x+Math.sin(heading)*step, nz=pos.z+Math.cos(heading)*step;
+    const od=Z0-pos.z, nd=Z0-nz;
+    if(inside){
+      if(nd>0){nx=T.MathUtils.clamp(nx,-W+1,W-1);nz=Math.max(nz,Z0-L+2)}
+      else inside=false;
+    }else if(nd>0&&nd<BURY&&Math.abs(nx)<W+1){
+      if(od<=0&&Math.abs(nx)<W-.8)inside=true;
+      else if(od<=0)nz=pos.z;
+      else nx=pos.x;
+    }
+    [nx,nz]=avoid(nx,nz,.25);
+    pos.x=nx;pos.z=nz;
+    u+=step/len;
+    const diff=a=>Math.atan2(Math.sin(a),Math.cos(a));
+    turtle.rotation.y+=diff(heading-turtle.rotation.y)*(1-Math.exp(-10*dt));
+    if(u>.999){
+      F[swing].copy(aim(swing,reach));
+      // 歩き続けるなら次の一歩、離したら後ろの足をそろえて止まる
+      if(s){len=reach?STEP:STEP/2;reach=STEP/2;u=0;liftFoot()}
+      else if(reach){len=STEP/2;reach=0;u=0;liftFoot()}
+      else walking=false;
+    }
+    phase=(swing+u)*Math.PI;
+  }
+  updateWorld(pos,chunks.size?2:99);
+  tune(dt);
+  probe(now);
+  const depth=inside?Z0-pos.z:0;
+  const base=inside?floorY(depth):0;
+  lift+=((height(pos.x,pos.z)+height(F[0].x,F[0].z)+height(F[1].x,F[1].z))/3-base-lift)*Math.min(1,dt*10);
+  pos.y=base+lift;
+
+  // 物理は1/60秒ずつ進める
+  amp+=((walking?1:0)-amp)*Math.min(1,dt*10);
+  if(!started){F.forEach((f,k)=>f.copy(aim(k,0)));P.forEach((q,i)=>{q.p.copy(target(i));q.o.copy(q.p)});lastRoot.copy(pos);started=true}
+  for(acc+=dt;acc>=H_;acc-=H_)simulate();
+  draw();drawItems();
+  const k=Math.max(.28,shade(depth));
+  mats.forEach(([m,c])=>m.color.copy(c).multiplyScalar(k));
+
+  const dist=cam.aspect<1?7:6;
+  want.set(pos.x-Math.sin(camYaw)*dist,0,pos.z-Math.cos(camYaw)*dist);
+  want.y=(inside?floorY(Math.max(0,Z0-want.z)):0)+3.8;
+  confine(want);
+  cam.position.lerp(want,1-Math.exp(-10*dt));
+  confine(cam.position);
+  look.lerp(want.set(pos.x,pos.y+1.2,pos.z),1-Math.exp(-10*dt));
+  cam.lookAt(look);
+  renderer.render(scene,cam);
+  requestAnimationFrame(frame);
+}
+turtle.rotation.y=Math.PI;
+cam.position.set(0,3.8,8);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
